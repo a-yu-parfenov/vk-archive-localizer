@@ -6,213 +6,455 @@ import org.jsoup.nodes.Element;
 import org.jsoup.select.Elements;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.PrintStream;
-import java.io.UnsupportedEncodingException;
 import java.net.URI;
-import java.net.URL;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.Stream;
 
 public class Main {
-    public static void main(String[] args) {
-        try {
-            System.setOut(new PrintStream(System.out, true, "UTF-8"));
-            System.setErr(new PrintStream(System.err, true, "UTF-8"));
-        } catch (UnsupportedEncodingException ignored) {}
 
-        // Укажите точный путь к файлу диалога из вашего распакованного архива VK
-        String inputHtmlPath = "./vk_archive/messages/123123123/messages0.html";
-        // Папка, куда сохранится локализованная версия диалога
-        String outputFolder = "./vk_localized_dialogs/";
+    // Настройки вежливого скачивания (Rate Limiting & Retry)
+    private static final long MIN_REQUEST_INTERVAL_MS = 250; // Базовая пауза между запросами (4 запроса/сек)
+    private static final long MAX_JITTER_MS = 150;           // Случайная добавка 0..150 мс, чтобы запросы не шли как робот
+    private static final int MAX_RETRIES = 3;                // Максимум повторных попыток при 429 / 5xx / сбое сети
+    private static final long INITIAL_BACKOFF_MS = 2000;     // Начальная задержка при ретрае (2 сек -> 4 сек -> 8 сек)
+
+    private static final Object RATE_LIMIT_LOCK = new Object();
+    private static long lastRequestTimestamp = 0;
+
+    // Единый HttpClient с таймаутами и поддержкой редиректов
+    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(10))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build();
+
+    // Карта соответствия MIME-типов расширениям файлов
+    private static final Map<String, String> MIME_TO_EXT = Map.ofEntries(
+            Map.entry("image/jpeg", ".jpg"),
+            Map.entry("image/png", ".png"),
+            Map.entry("image/gif", ".gif"),
+            Map.entry("image/webp", ".webp"),
+            Map.entry("audio/ogg", ".ogg"),
+            Map.entry("audio/mpeg", ".mp3"),
+            Map.entry("audio/mp4", ".m4a"),
+            Map.entry("video/mp4", ".mp4"),
+            Map.entry("application/pdf", ".pdf"),
+            Map.entry("application/zip", ".zip"),
+            Map.entry("text/plain", ".txt")
+    );
+
+    public static void main(String[] args) {
+        System.setOut(new PrintStream(System.out, true, StandardCharsets.UTF_8));
+        System.setErr(new PrintStream(System.err, true, StandardCharsets.UTF_8));
+
+        // Укажите путь к корневой папке распакованного архива VK
+        String archiveRootPath = "./vk_archive";
+        // Папка, куда сохранится локализованная версия архива
+        String outputRootPath = "./vk_localized_dialogs";
 
         long startTime = System.currentTimeMillis();
 
         try {
-            System.out.println("🚀 Запуск локализатора архива VK...");
-            localizeVkDialog(inputHtmlPath, outputFolder);
+            System.out.println("🚀 Запуск пакетного локализатора архива VK...");
+            localizeVkArchive(archiveRootPath, outputRootPath);
 
             long endTime = System.currentTimeMillis();
             double duration = (endTime - startTime) / 1000.0;
-            System.out.printf("%n⏱️ Время обработки диалога: %.2f сек.%n", duration);
-            System.out.println("✅ Локализация успешно завершена!");
+            System.out.printf("%n⏱️ Общее время обработки архива: %.2f сек.%n", duration);
+            System.out.println("✅ Локализация всех диалогов успешно завершена!");
         } catch (IOException e) {
-            System.err.println("❌ Ошибка при обработке файла: " + e.getMessage());
+            System.err.println("❌ Критическая ошибка при обработке архива: " + e.getMessage());
         }
     }
 
-    public static void localizeVkDialog(String inputHtml, String outputDir) throws IOException {
-        Path sourceFile = Paths.get(inputHtml);
-        if (!Files.exists(sourceFile)) {
-            throw new IOException("Файл архива VK не найден по пути: " + sourceFile.toAbsolutePath());
+    public static void localizeVkArchive(String archiveDirStr, String outputDirStr) throws IOException {
+        Path archiveRoot = Paths.get(archiveDirStr).toAbsolutePath().normalize();
+        Path messagesSourceDir = archiveRoot.resolve("messages");
+
+        if (!Files.exists(messagesSourceDir) || !Files.isDirectory(messagesSourceDir)) {
+            throw new IOException("Папка с сообщениями не найдена по пути: " + messagesSourceDir);
         }
 
-        // Парсим локальный HTML файл средствами Jsoup
-        System.out.println("📖 Чтение исходного файла архива...");
-        // В архивах VK обычно используется кодировка Windows-1251 или UTF-8.
-        // Если русский текст отобразится некорректно, замените UTF-8 ниже на Windows-1251
-        Document doc = parseHtmlWithAutoCharset(sourceFile);
+        Path outputRoot = Paths.get(outputDirStr).toAbsolutePath().normalize();
+        Path messagesOutputDir = outputRoot.resolve("messages");
+        Files.createDirectories(messagesOutputDir);
 
-        // Вытаскиваем имя диалога из тега title или заголовка страницы
-        String dialogName = "dialog_id";
-        Element titleEl = doc.selectFirst("title, h1, .ui_crumb");
-        if (titleEl != null) {
-            dialogName = titleEl.text().replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        // Копируем общий style.css из корня vk_archive в корень vk_localized_dialogs
+        Path targetCss = copyRootStylesheet(archiveRoot, outputRoot);
+
+        // Находим все подпапки диалогов внутри vk_archive/messages/
+        List<Path> dialogDirs;
+        try (Stream<Path> stream = Files.list(messagesSourceDir)) {
+            dialogDirs = stream
+                    .filter(Files::isDirectory)
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                    .toList();
         }
 
-        // Создаем папки для итогового HTML и вложенных медиафайлов
-        Path resultFolder = Paths.get(outputDir, dialogName);
+        int totalDialogs = dialogDirs.size();
+        System.out.println("📂 Найдено папок диалогов для обработки: " + totalDialogs);
+
+        Map<String, String> folderRenameMap = new HashMap<>();
+
+        for (int idx = 0; idx < totalDialogs; idx++) {
+            Path dialogSourceDir = dialogDirs.get(idx);
+            String peerId = dialogSourceDir.getFileName().toString();
+
+            System.out.printf("%n==================================================%n");
+            System.out.printf("💬 [%d/%d] Обработка диалога ID: %s%n", idx + 1, totalDialogs, peerId);
+
+            try {
+                String createdFolderName = processSingleDialog(dialogSourceDir, messagesOutputDir, targetCss);
+                if (createdFolderName != null) {
+                    folderRenameMap.put(peerId, createdFolderName);
+                }
+            } catch (Exception e) {
+                System.err.println("⚠️ Ошибка при обработке диалога " + peerId + ": " + e.getMessage());
+            }
+        }
+
+        localizeIndexMessagesFile(messagesSourceDir, messagesOutputDir, targetCss, folderRenameMap);
+    }
+
+    private static String processSingleDialog(Path dialogSourceDir, Path messagesOutputDir, Path targetCss)
+            throws IOException {
+
+        String peerId = dialogSourceDir.getFileName().toString();
+
+        List<Path> htmlFiles;
+        try (Stream<Path> files = Files.list(dialogSourceDir)) {
+            htmlFiles = files
+                    .filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().toLowerCase().endsWith(".html"))
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                    .toList();
+        }
+
+        if (htmlFiles.isEmpty()) {
+            System.out.println("⏭️ В папке " + peerId + " нет HTML-файлов, пропускаем.");
+            return null;
+        }
+
+        Document firstDoc = parseHtmlWithAutoCharset(htmlFiles.get(0));
+        String dialogTitle = extractDialogTitle(firstDoc, peerId);
+
+        String folderName = dialogTitle + " (" + peerId + ")";
+        Path resultFolder = messagesOutputDir.resolve(folderName);
         Path imagesPath = resultFolder.resolve("images");
         Path docsPath = resultFolder.resolve("docs");
 
         Files.createDirectories(imagesPath);
         Files.createDirectories(docsPath);
 
-        System.out.println("📁 Создана рабочая директория: " + resultFolder.toAbsolutePath());
+        System.out.println("📁 Целевая папка: " + folderName + " (страниц: " + htmlFiles.size() + ")");
 
-        // 1. НАХОДИМ И СКАЧИВАЕМ КАРТИНКИ
+        Map<String, String> downloadedCache = new HashMap<>();
+
+        for (Path htmlFile : htmlFiles) {
+            System.out.println("  📄 Файл: " + htmlFile.getFileName());
+            Document doc = htmlFile.equals(htmlFiles.get(0))
+                    ? firstDoc
+                    : parseHtmlWithAutoCharset(htmlFile);
+
+            localizeDocumentMedia(doc, imagesPath, docsPath, downloadedCache);
+
+            doc.charset(StandardCharsets.UTF_8);
+            updateStylesheetLink(doc, resultFolder, targetCss);
+
+            Path outputHtmlFile = resultFolder.resolve(htmlFile.getFileName());
+            Files.writeString(outputHtmlFile, doc.outerHtml(), StandardCharsets.UTF_8);
+        }
+
+        System.out.println("✅ Диалог сохранен: " + resultFolder);
+        return folderName;
+    }
+
+    private static String extractDialogTitle(Document doc, String fallbackId) {
+        Element titleEl = doc.selectFirst(".page_block_header_inner > .ui_crumb:last-child, " +
+                "._header_inner > .ui_crumb:last-child");
+        if (titleEl != null && !titleEl.text().isBlank()) {
+            String cleaned = titleEl.text()
+                    .replaceAll("[\\\\/:*?\"<>|]", "_")
+                    .replaceAll("\\s+", " ")
+                    .trim();
+            if (!cleaned.isEmpty()) {
+                return cleaned;
+            }
+        }
+        return "dialog_" + fallbackId;
+    }
+
+    private static void localizeDocumentMedia(
+            Document doc,
+            Path imagesPath,
+            Path docsPath,
+            Map<String, String> downloadedCache) {
+
+        // 1. КАРТИНКИ
         Elements images = doc.select("img, .attachment__image, a.attachment__link, a.attachment__link_photo");
-        int imgCount = 0;
+        int imgDownloaded = 0;
+        int imgCached = 0;
+        int imgFailed = 0;
         int totalImages = images.size();
-        System.out.println("🖼️ Найдено изображений для скачивания: " + totalImages);
 
         for (int i = 0; i < totalImages; i++) {
             Element img = images.get(i);
-            // Ссылка может быть как в src картинки, так и в href оборачивающей ссылки
-            String imgUrl = img.hasAttr("src") ? img.attr("src") : img.attr("href");
+            String attrName = img.hasAttr("src") ? "src" : "href";
+            String imgUrl = img.attr(attrName).trim();
 
-            // Скачиваем только внешние интернет-ссылки CDN ВКонтакте
-            if (imgUrl.startsWith("http://") || imgUrl.startsWith("https://")) {
-                try {
-                    String ext = getFileExtension(imgUrl);
-                    String localName = UUID.randomUUID().toString() + ext;
-                    Path targetPath = imagesPath.resolve(localName);
-
-                    downloadFile(imgUrl, targetPath);
-                    imgCount++;
-
-                    // Меняем адрес в HTML на относительный локальный путь
-                    if (img.hasAttr("src")) {
-                        img.attr("src", "images/" + localName);
-                    } else {
-                        img.attr("href", "images/" + localName);
+            if (isExternalHttpUrl(imgUrl)) {
+                if (downloadedCache.containsKey(imgUrl)) {
+                    img.attr(attrName, downloadedCache.get(imgUrl));
+                    imgCached++;
+                } else {
+                    try {
+                        String localRelPath = downloadMediaWithRetry(imgUrl, imagesPath, "images", ".jpg");
+                        downloadedCache.put(imgUrl, localRelPath);
+                        img.attr(attrName, localRelPath);
+                        imgDownloaded++;
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    } catch (Exception e) {
+                        imgFailed++;
                     }
-                } catch (Exception e) {
-                    // Пропускаем битые или удаленные с серверов файлы
                 }
             }
             printProgressBar(i + 1, totalImages, "Картинки");
         }
-        System.out.println("\n📊 Успешно локализовано картинок: " + imgCount);
-
-        // 2. НАХОДИМ И СКАЧИВАЕМ ДРУГОЙ КОНТЕНТ (Документы, Голосовые сообщения, Файлы)
-        Elements links = doc.select("a.attachment__link, a.attachment__link_doc, .attachment a");
-        int docCount = 0;
+        if (totalImages > 0) {
+            System.out.printf("%n     🖼️ Картинки: скачано %d | кэш %d | ошибок %d%n",
+                    imgDownloaded, imgCached, imgFailed);
+        }
+        // 2. ДОКУМЕНТЫ, ГОЛОСОВЫЕ И ВЛОЖЕНИЯ
+        Elements links = doc.select("a.attachment__link:not(.attachment__link_photo), a.attachment__link_doc, .attachment a");
+        int docDownloaded = 0;
+        int docCached = 0;
+        int docFailed = 0;
         int totalLinks = links.size();
-        System.out.println("📄 Проверка вложенных документов и файлов: " + totalLinks);
-
         for (int i = 0; i < totalLinks; i++) {
             Element link = links.get(i);
-            String fileUrl = link.attr("href");
-
-            if (fileUrl.startsWith("http://") || fileUrl.startsWith("https://")) {
-                try {
-                    String ext = getFileExtension(fileUrl);
-                    // Подстраховка для документов без явного расширения
-                    if (ext.length() > 5 || !fileUrl.contains(".")) ext = ".dat";
-
-                    String localName = UUID.randomUUID().toString() + ext;
-                    Path targetPath = docsPath.resolve(localName);
-
-                    downloadFile(fileUrl, targetPath);
-                    docCount++;
-
-                    // Переписываем ссылку на локальную папку docs/
-                    link.attr("href", "docs/" + localName);
-                } catch (Exception ignored) {}
+            String fileUrl = link.attr("href").trim();
+            if (isExternalHttpUrl(fileUrl)) {
+                if (downloadedCache.containsKey(fileUrl)) {
+                    link.attr("href", downloadedCache.get(fileUrl));
+                    docCached++;
+                } else {
+                    try {
+                        String localRelPath = downloadMediaWithRetry(fileUrl, docsPath, "docs", ".dat");
+                        downloadedCache.put(fileUrl, localRelPath);
+                        link.attr("href", localRelPath);
+                        docDownloaded++;
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    } catch (Exception e) {
+                        docFailed++;
+                    }
+                }
             }
             printProgressBar(i + 1, totalLinks, "Документы");
         }
-        System.out.println("\n📊 Успешно локализовано документов: " + docCount);
-
-        // Обновляем кодировку в <head> документа, чтобы браузер открыл его как UTF-8
-        doc.charset(StandardCharsets.UTF_8);
-
-        localizeStylesheet(doc, sourceFile, Paths.get(outputDir));
-
-        // 3. СОХРАНЯЕМ ОБНОВЛЕННЫЙ HTML НА ДИСК
-        Path outputHtmlFile = resultFolder.resolve("messages.html");
-        // Записываем измененный DOM обратно в файл в кодировке UTF-8
-        Files.writeString(outputHtmlFile, doc.outerHtml(), StandardCharsets.UTF_8);
-
-        System.out.println("💾 Модифицированный HTML сохранен: " + outputHtmlFile.toAbsolutePath());
-        System.out.println("💡 Теперь вы можете открыть этот файл без интернета — весь контент подгрузится локально.");
+        if (totalLinks > 0) {
+            System.out.printf("%n     📄 Документы: скачано %d | кэш %d | ошибок %d%n",
+                    docDownloaded, docCached, docFailed);
+        }
     }
-
+    /**
+     * Выполняет загрузку с соблюдением Rate Limit и повторными попытками при 429 / 5xx / сетевых сбоях.
+     */
+    private static String downloadMediaWithRetry(
+            String urlStr,
+            Path targetDir,
+            String relativeFolderName,
+            String defaultExt) throws IOException, InterruptedException {
+        long backoffMs = INITIAL_BACKOFF_MS;
+        for (int attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
+            // Выдерживаем вежливую паузу перед каждым запросом
+            acquireRateLimitSlot();
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(urlStr))
+                    .timeout(Duration.ofSeconds(30))
+                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+                    .header("Accept", "/")
+                    .GET()
+                    .build();
+            Path tempFile = Files.createTempFile(targetDir, "tmp_", ".part");
+            try {
+                HttpResponse response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofFile(tempFile));
+                int status = response.statusCode();
+                if (status >= 200 && status < 300) {
+                    String contentType = response.headers()
+                            .firstValue("Content-Type")
+                            .map(ct -> ct.split(";")[0].trim().toLowerCase())
+                            .orElse("");
+                    String ext = resolveExtension(contentType, urlStr, defaultExt);
+                    String localName = UUID.randomUUID() + ext;
+                    Path finalTarget = targetDir.resolve(localName);
+                    Files.move(tempFile, finalTarget, StandardCopyOption.REPLACE_EXISTING);
+                    return relativeFolderName + "/" + localName;
+                }
+                Files.deleteIfExists(tempFile);
+                // Если сервер просит притормозить (429) или временно недоступен (5xx) — делаем ретрай
+                if ((status == 429 || status >= 500) && attempt <= MAX_RETRIES) {
+                    long retryAfterMs = (long) parseRetryAfterHeader(response).orElse(backoffMs);
+                    System.out.printf("%n     ⏸️ HTTP %d (попытка %d/%d). Пауза %.1f сек...%n",
+                            status, attempt, MAX_RETRIES, retryAfterMs / 1000.0);
+                    Thread.sleep(retryAfterMs);
+                    backoffMs *= 2;
+                    continue;
+                }
+                // Для 404, 403 и т.д. ретраи бессмысленны
+                throw new IOException("HTTP статус " + status + " для " + urlStr);
+            } catch (IOException e) {
+                Files.deleteIfExists(tempFile);
+                if (attempt <= MAX_RETRIES && isTransientNetworkError(e)) {
+                    System.out.printf("%n     🔄 Сетевой сбой (попытка %d/%d). Пауза %.1f сек...%n",
+                            attempt, MAX_RETRIES, backoffMs / 1000.0);
+                    Thread.sleep(backoffMs);
+                    backoffMs *= 2;
+                } else {
+                    throw e;
+                }
+            } catch (InterruptedException e) {
+                Files.deleteIfExists(tempFile);
+                throw e;
+            }
+        }
+        throw new IOException("Превышено число попыток загрузки: " + urlStr);
+    }
+    /**
+     * Потокобезопасный ограничитель частоты запросов с добавлением случайного джиттера.
+     */
+    private static void acquireRateLimitSlot() throws InterruptedException {
+        long sleepTime = 0;
+        synchronized (RATE_LIMIT_LOCK) {
+            long now = System.currentTimeMillis();
+            long jitter = ThreadLocalRandom.current().nextLong(0, MAX_JITTER_MS + 1);
+            long nextAllowedTime = lastRequestTimestamp + MIN_REQUEST_INTERVAL_MS + jitter;
+            if (now < nextAllowedTime) {
+                sleepTime = nextAllowedTime - now;
+                lastRequestTimestamp = nextAllowedTime;
+            } else {
+                lastRequestTimestamp = now;
+            }
+        }
+        if (sleepTime > 0) {
+            Thread.sleep(sleepTime);
+        }
+    }
+    private static java.util.Optional parseRetryAfterHeader(HttpResponse<?> response) {
+        return response.headers()
+                .firstValue("Retry-After")
+                .flatMap(val -> {
+                    try {
+                        long seconds = Long.parseLong(val.trim());
+                        return java.util.Optional.of(Math.max(1000L, seconds * 1000L));
+                    } catch (NumberFormatException e) {
+                        return java.util.Optional.empty();
+                    }
+                });
+    }
+    private static boolean isTransientNetworkError(IOException e) {
+        String msg = e.getMessage();
+        // Если это наша явная ошибка со статусом 404/403, повторять не нужно
+        return msg == null || !msg.startsWith("HTTP статус ");
+    }
+    private static Path copyRootStylesheet(Path archiveRoot, Path outputRoot) throws IOException {
+        Path sourceCss = archiveRoot.resolve("style.css");
+        if (Files.exists(sourceCss)) {
+            Path targetCss = outputRoot.resolve("style.css");
+            Files.copy(sourceCss, targetCss, StandardCopyOption.REPLACE_EXISTING);
+            System.out.println("🎨 Файл стилей скопирован: " + targetCss);
+            return targetCss;
+        }
+        System.out.println("⚠️ Файл style.css не найден в корне архива: " + sourceCss);
+        return null;
+    }
+    private static void updateStylesheetLink(Document doc, Path htmlParentFolder, Path targetCss) {
+        if (targetCss == null) return;
+        String relativeCssPath = htmlParentFolder.relativize(targetCss).toString().replace("\\", "/");
+        Element cssLink = doc.selectFirst("link[href$='style.css']");
+        if (cssLink != null) {
+            cssLink.attr("href", relativeCssPath);
+        }
+    }
+    private static void localizeIndexMessagesFile(
+            Path messagesSourceDir,
+            Path messagesOutputDir,
+            Path targetCss,
+            Map<String, String> folderRenameMap) throws IOException {
+        Path indexSource = messagesSourceDir.resolve("index-messages.html");
+        if (!Files.exists(indexSource)) return;
+        Document indexDoc = parseHtmlWithAutoCharset(indexSource);
+        indexDoc.charset(StandardCharsets.UTF_8);
+        updateStylesheetLink(indexDoc, messagesOutputDir, targetCss);
+        for (Element link : indexDoc.select("a[href]")) {
+            String href = link.attr("href");
+            for (Map.Entry<String, String> entry : folderRenameMap.entrySet()) {
+                String oldPrefix = entry.getKey() + "/";
+                if (href.startsWith(oldPrefix)) {
+                    link.attr("href", entry.getValue() + "/" + href.substring(oldPrefix.length()));
+                    break;
+                }
+            }
+        }
+        Path indexTarget = messagesOutputDir.resolve("index-messages.html");
+        Files.writeString(indexTarget, indexDoc.outerHtml(), StandardCharsets.UTF_8);
+        System.out.println("\n📑 Общий список диалогов сохранен: " + indexTarget);
+    }
+    private static boolean isExternalHttpUrl(String url) {
+        return url.startsWith("http://") || url.startsWith("https://");
+    }
+    private static String resolveExtension(String contentType, String url, String defaultExt) {
+        if (MIME_TO_EXT.containsKey(contentType)) {
+            return MIME_TO_EXT.get(contentType);
+        }
+        String cleanUrl = url.contains("?") ? url.substring(0, url.indexOf("?")) : url;
+        int lastSlash = cleanUrl.lastIndexOf('/');
+        int lastDot = cleanUrl.lastIndexOf('.');
+        if (lastDot > lastSlash && lastDot != -1) {
+            String ext = cleanUrl.substring(lastDot).toLowerCase();
+            if (ext.length() >= 2 && ext.length() <= 5) {
+                return ext;
+            }
+        }
+        return defaultExt;
+    }
     private static void printProgressBar(int current, int total, String label) {
+        if (total == 0) return;
         int barLength = 30;
         double percentage = ((double) current / total) * 100;
         int completedLength = (int) ((double) current / total * barLength);
         StringBuilder sb = new StringBuilder();
-        sb.append(String.format("\r⏳ Загрузка [%s]: [", label));
+        sb.append(String.format("\r     ⏳ [%s]: [", label));
         for (int i = 0; i < barLength; i++) {
             if (i < completedLength) sb.append("=");
             else if (i == completedLength) sb.append(">");
             else sb.append(" ");
         }
         sb.append(String.format("] %d/%d (%.1f%%)", current, total, percentage));
-        System.out.print(sb.toString());
+        System.out.print(sb);
     }
-
-    private static void downloadFile(String urlStr, Path targetPath) throws IOException {
-        URL url = URI.create(urlStr).toURL();
-        try (InputStream in = url.openStream()) {
-            Files.copy(in, targetPath, StandardCopyOption.REPLACE_EXISTING);
-        }
-    }
-
-    private static String getFileExtension(String url) {
-        if (url.contains(".")) {
-            String ext = url.substring(url.lastIndexOf("."));
-            if (ext.contains("?")) ext = ext.substring(0, ext.indexOf("?"));
-            if (ext.length() <= 5) return ext;
-        }
-        return ".jpg";
-    }
-
     private static Document parseHtmlWithAutoCharset(Path file) throws IOException {
-        // 1. Сначала доверяем встроенному детектору Jsoup (по BOM и <meta charset="...">)
         Document doc = Jsoup.parse(file.toFile(), null);
-
-        // 2. Подстраховка: если <meta charset> в файле не было и Jsoup по умолчанию взял UTF-8,
-        // но в тексте появились символы замены '\uFFFD' (), перечитываем как Windows-1251
         if (doc.outerHtml().contains("\uFFFD")) {
             doc = Jsoup.parse(file.toFile(), "Windows-1251");
         }
-
         return doc;
-    }
-
-    private static void localizeStylesheet(Document doc, Path sourceFile, Path outputRootDir) throws IOException {
-        // 1. Ищем style.css в корне архива (поднимаемся от .../messages/peer_id.html на 2 уровня вверх)
-        Path archiveRoot = sourceFile.toAbsolutePath().getParent().getParent();
-        Path sourceCss = archiveRoot != null ? archiveRoot.resolve("../style.css") : null;
-
-        if (sourceCss != null && Files.exists(sourceCss)) {
-            // 2. Копируем style.css в общую папку выходных диалогов (vk_localized_dialogs/style.css)
-            Path targetCss = outputRootDir.resolve("style.css");
-            Files.copy(sourceCss, targetCss, StandardCopyOption.REPLACE_EXISTING);
-
-            // 3. Меняем ссылку в HTML с "../../style.css" на "../style.css"
-            Element cssLink = doc.selectFirst("link[href$='style.css']");
-            if (cssLink != null) {
-                cssLink.attr("href", "../style.css");
-            }
-            System.out.println("🎨 Файл стилей скопирован: " + targetCss.toAbsolutePath());
-        }
     }
 }
